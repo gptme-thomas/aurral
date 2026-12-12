@@ -1,7 +1,7 @@
 import { test, afterAll } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseFile, updateFile } from "music-metadata/node";
@@ -13,10 +13,11 @@ import { useFakeClock } from "../helpers/fakeClock.ts";
 useFakeClock();
 
 const tempDir = await mkdtemp(path.join(os.tmpdir(), "aurral-artist-credits-"));
-const [isolatedState, { readAurralIdentity, writeAudioMetadata }] = await setupIsolatedBackend(
-  "download-artist-credits",
-  () => import("../../backend/services/downloadUtils.ts"),
-);
+const [isolatedState, { readAurralIdentity, writeAudioMetadata, writeImportedFileMetadata }] =
+  await setupIsolatedBackend(
+    "download-artist-credits",
+    () => import("../../backend/services/downloadUtils.ts"),
+  );
 const KENDRICK = "381086ea-f511-4aba-bdf9-71c753dc5077";
 const SZA = "272989c8-5535-492d-a25c-9f58803e027f";
 const job = {
@@ -49,6 +50,90 @@ const isReleaseBrowse = (url: URL, albumMbid: string) =>
 afterAll(async () => {
   await cleanupIsolatedState(isolatedState);
   await rm(tempDir, { recursive: true, force: true });
+});
+
+test("deemix preserves existing tags and artwork and only fills verified gaps", async (t) => {
+  const releaseMbid = "6161da9f-4b63-4f79-a9aa-398933230122";
+  const otherRelease = "2d8c1534-0585-4e7c-8efb-920a12565236";
+  const trackNumber = 3;
+  stubFetch(t, (url) =>
+    url.pathname === `/v1/album/${job.albumMbid}`
+      ? json({
+          id: job.albumMbid,
+          title: job.albumName,
+          artistId: KENDRICK,
+          artists: [{ id: KENDRICK, name: "Kendrick Lamar" }],
+          releases: [
+            {
+              id: releaseMbid,
+              status: "Official",
+              tracks: [
+                {
+                  id: "99df6070-dda3-459b-aa72-da42fb664674",
+                  recordingId: job.trackMbid,
+                  title: job.trackName,
+                  trackPosition: trackNumber,
+                  mediumNumber: 1,
+                  artistId: KENDRICK,
+                },
+              ],
+            },
+          ],
+        })
+      : json({}, 404),
+  );
+  const requested = { ...job, releaseMbid, trackNumber, releaseYear: 2018 };
+  const cover = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/nhoAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const complete = makeAudio("deemix-complete.mp3", ["-c:a", "libmp3lame"]);
+  await updateFile(complete, {
+    title: job.trackName,
+    artist: "Kendrick Lamar, SZA",
+    album: "All the Stars - Single",
+    trackNumber: 1,
+    date: "2017",
+    mbReleaseId: otherRelease,
+    barcode: "0012345678905",
+    catalogNumber: "DEEZER-1",
+    picture: [{ format: "image/png", type: "Cover (front)", data: cover }],
+  });
+  const original = await readFile(complete);
+  await writeAudioMetadata(complete, requested, { source: "deemix" });
+  assert.deepEqual(await readFile(complete), original);
+
+  const partial = makeAudio("deemix-incomplete.mp3", ["-c:a", "libmp3lame"]);
+  const sourceTags = {
+    album: "Deezer Album",
+    mbReleaseId: releaseMbid,
+    barcode: "0012345678905",
+    picture: [{ format: "image/png", type: "Cover (front)", data: cover }],
+  };
+  await updateFile(partial, sourceTags);
+  await writeImportedFileMetadata(partial, requested, { source: "deemix" });
+  const { common } = await parseFile(partial);
+  assert.equal(common.title, job.trackName);
+  assert.equal(common.album, sourceTags.album);
+  assert.equal(common.trackNumber, trackNumber);
+  assert.equal(common.barcode, sourceTags.barcode);
+  assert.deepEqual(Buffer.from(common.picture?.[0]?.data ?? []), cover);
+
+  const unmatched = makeAudio("deemix-unmatched-release.mp3", ["-c:a", "libmp3lame"]);
+  await updateFile(unmatched, { album: sourceTags.album });
+  await writeAudioMetadata(unmatched, requested, { source: "deemix" });
+  const { common: unmatchedTags } = await parseFile(unmatched);
+  assert.equal(unmatchedTags.title, job.trackName);
+  assert.equal(unmatchedTags.album, sourceTags.album);
+  assert.equal(unmatchedTags.trackNumber, undefined);
+  assert.equal(unmatchedTags.mbReleaseId, undefined);
+
+  const soulseek = makeAudio("soulseek-edition.mp3", ["-c:a", "libmp3lame"]);
+  await updateFile(soulseek, sourceTags);
+  await writeImportedFileMetadata(soulseek, requested, { source: "slskd" });
+  const { common: soulseekTags } = await parseFile(soulseek);
+  assert.equal(soulseekTags.album, job.albumName);
+  assert.equal(soulseekTags.barcode, undefined);
 });
 
 test("a download reads guest credits from v1 album metadata without calling MusicBrainz", async (t) => {

@@ -21,7 +21,7 @@ Make sure your Deezer plan supports the bitrate you picked — FLAC needs a loss
 ## How it works
 
 - Aurral looks for a matching Deezer album first and queues only the tracks you need (or the full album when you requested every track), skipping tracks unavailable in your region and falling back to your next download source.
-- Finished files are verified against your [Quality](/using/playlists/#quality) profile, tagged, and moved into your Library folder, then cleared from the deemix queue.
+- Aurral checks the files against your [Quality](/using/playlists/#quality) profile and moves them into the Library. It preserves deemix tags and embedded covers. It fills missing release details when the file identifies the same release as the download request.
 - For quality upgrades, Aurral only asks deemix when your configured bitrate can actually beat the file you already have.
 
 ## Download source priority

@@ -1086,7 +1086,7 @@ async function commitValidatedDownload(params: {
   );
   const committed = await withPipelineCommitLock(payload, async () => {
     if (!inPlace) {
-      await writeAudioMetadata(filePath, resolvedTrack);
+      await writeAudioMetadata(filePath, resolvedTrack, { source: source.id });
       recordTrackJobMoving(job);
     }
     const committedFinalPath = inPlace
