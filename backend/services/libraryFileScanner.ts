@@ -269,6 +269,12 @@ function resolveArtistMbidsFromTags(common: Partial<ICommonTagsResult>, taggedAl
     ];
   }
   if (isVariousArtistsCredit(taggedAlbumArtist)) return [VARIOUS_ARTISTS_MBID];
+  if (
+    common.compilation &&
+    taggedAlbumArtist &&
+    taggedAlbumArtist !== resolveUsableTrackArtist(common)
+  )
+    return [];
   const single = normalizeMbid(common.mbArtistId);
   return single ? [single] : [];
 }
@@ -301,6 +307,20 @@ function resolveUsableTrackArtist(common: Partial<ICommonTagsResult>) {
   return rawTrackArtist && !UNKNOWN_ARTIST_TAG.test(rawTrackArtist) ? rawTrackArtist : "";
 }
 
+// A compiler credit describes the collection. The files may be spread
+// across performer folders or arrive one by one from the watcher.
+function compilationArtist(common: Partial<ICommonTagsResult>, releaseYear: string) {
+  const album = text(common.album);
+  if (!album || UNKNOWN_ALBUM_TAG.test(album) || common.mbAlbumArtistId) return "";
+  if (common.compilation != null) return common.compilation ? "Various Artists" : "";
+  const position = numberPart(common.trackNumber);
+  const total = numberPart(common.trackTotal);
+  const numbered = position > 0 && total > 1 && position <= total;
+  return releaseYear && numbered && /\bcompiled(?: and mixed)? by\s+\S/i.test(album)
+    ? "Various Artists"
+    : "";
+}
+
 function resolveRecordArtistInfo(
   common: Partial<ICommonTagsResult>,
   fallbackArtistName: string,
@@ -308,11 +328,9 @@ function resolveRecordArtistInfo(
 ) {
   const usableTrackArtist = resolveUsableTrackArtist(common);
   const fallbackArtist = fallbackArtistName !== "Unknown Artist" ? fallbackArtistName : "";
-  const taggedAlbumArtist = resolveTaggedAlbumArtist(
-    common,
-    usableTrackArtist || fallbackArtist,
-    releaseYear,
-  );
+  const taggedAlbumArtist =
+    resolveTaggedAlbumArtist(common, usableTrackArtist || fallbackArtist, releaseYear) ||
+    compilationArtist(common, releaseYear);
   const artistMbids = resolveArtistMbidsFromTags(common, taggedAlbumArtist);
   const artistMbid = artistMbids[0] ?? null;
   const multiAlbumArtistNames = resolveMultiAlbumArtistNames(

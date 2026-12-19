@@ -94,6 +94,104 @@ test("a Various Artists album files under Various Artists when only its tracks c
   );
 });
 
+test("a compilation flag supplies only a missing album artist, never the track credit", () => {
+  const tags = { album: "Night Drive", artist: "Solo", compilation: true, mbArtistId: [RELEASE] };
+  const record = buildMetadataRecord({ common: tags }, "/music/Solo/Song.flac", "/music");
+  assert.equal(record.albumArtist, "Various Artists");
+  assert.equal(record.artistMbid, VARIOUS_ARTISTS_MBID);
+  assert.deepEqual(record.trackArtistMbids, [RELEASE]);
+  assert.equal(record.trackArtistName, "Solo");
+  assert.equal(record.trackMetadata.tags.albumArtist, undefined);
+  const credited = buildMetadataRecord(
+    { common: { ...tags, albumArtist: "Resident DJ" } },
+    "/music/song.flac",
+    "/music",
+  );
+  assert.equal(credited.albumArtist, "Resident DJ");
+  assert.equal(credited.artistMbid, null);
+  const unknown = buildMetadataRecord(
+    { common: { ...tags, album: "" } },
+    "/music/song.flac",
+    "/music",
+  );
+  assert.equal(unknown.artistName, "Solo");
+});
+
+test("a numbered compiled release stays together across performer folders and rescans", async () => {
+  const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { scanMusicRoot } = await import("../../backend/services/libraryFileScanner.ts");
+  const { getLibraryMediaFile } = await import("../../backend/services/libraryMediaStore.ts");
+  const root = await mkdtemp(path.join(os.tmpdir(), "aurral-compiled-"));
+  try {
+    const files = await Promise.all(
+      ["One", "Two", "Three"].map(async (artist) => {
+        const dir = path.join(root, artist);
+        await mkdir(dir);
+        const file = path.join(dir, "Song.mp3");
+        await writeFile(file, "audio");
+        return file;
+      }),
+    );
+    const scan = async (album: string, filePaths = files) => {
+      const result = await scanMusicRoot({
+        rootPath: root,
+        source: "readonly",
+        force: true,
+        filePaths,
+        metadataReader: async (file) => ({
+          common: {
+            artist: path.basename(path.dirname(file)),
+            title: "Song",
+            album,
+            year: 2020,
+            trackNumber: files.indexOf(file) + 1,
+            trackTotal: 3,
+          },
+          format: { duration: 150 },
+        }),
+      });
+      assert.equal(result.filesFailed, 0);
+      const rows = files.map((file) => getLibraryMediaFile({ source: "readonly", path: file }));
+      assert.equal(new Set(rows.map((row) => row?.track_id)).size, 3);
+      return new Set(rows.map((row) => row?.album_id));
+    };
+    assert.equal((await scan("Ordinary title")).size, 3);
+    for (const album of ["Summer (Compiled by DJ)", "Deep (Compiled and Mixed by DJ)"]) {
+      const ids = await scan(album);
+      assert.equal(ids.size, 1);
+      assert.deepEqual(await scan(album, files.slice(1)), ids);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a compiler credit needs a year and credible numbering, and respects explicit tags", () => {
+  const tagged = {
+    album: "Night (Compiled by Sam)",
+    artist: "Guest",
+    trackNumber: 4,
+    trackTotal: 8,
+    year: 2020,
+  };
+  for (const override of [
+    { year: undefined },
+    { trackTotal: 3 },
+    { trackNumber: 0 },
+    { compilation: false },
+    { albumArtist: "Guest" },
+  ]) {
+    const record = buildMetadataRecord(
+      { common: { ...tagged, ...override } },
+      "/music/file.mp3",
+      "/music",
+    );
+    assert.equal(record.albumArtist, "Guest");
+  }
+});
+
 test("an album artist tag holding several NUL-separated values names the album for its first artist", () => {
   const names = (taggedAlbumArtist: string) => {
     const { artistName, albumArtist } = buildMetadataRecord(
