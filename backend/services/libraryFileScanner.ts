@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import path from "path";
+import { readIsrc } from "./trackMatching/nativeMatcher.ts";
 import type { ICommonTagsResult, IFormat, IOptions } from "music-metadata";
 import { parseFile } from "./musicMetadata.ts";
 import { db } from "../config/db-sqlite.ts";
@@ -213,11 +214,18 @@ const applyMetadataEnrichment = (
   return { ...metadata, common };
 };
 
-function readPathFallback(filePath: string, rootPath: string) {
+function readFilePosition(fileName: string, taggedTitle?: string) {
+  // A numeric title like 210407.2 has no prefix. Keep inferring positions
+  // when a tag includes both the prefix and song name, e.g. 03-Time.
+  if (fileName === taggedTitle && /^\d+(?:\.\d+)*$/.test(fileName)) return null;
+  return /^(?:([1-9])-(?=\d{2,3}(?:[. _]|$)))?(\d+)(?:[. _-]+|$)/.exec(fileName);
+}
+
+function readPathFallback(filePath: string, rootPath: string, taggedTitle?: string) {
   const relative = path.relative(rootPath, filePath);
   const segments = relative.split(path.sep).filter(Boolean);
   const fileName = path.basename(filePath, path.extname(filePath));
-  const position = /^(?:([1-9])-(?=\d{2,3}(?:[. _]|$)))?(\d+)(?:[. _-]+|$)/.exec(fileName);
+  const position = readFilePosition(fileName, taggedTitle);
   return {
     artistName: text(segments.at(-3)) || "Unknown Artist",
     albumName: text(segments.at(-2)) || "Unknown Album",
@@ -373,7 +381,7 @@ function buildRecordQuality(format: ScannedMetadata["format"]) {
 
 function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPath: string) {
   const common = normalizeMetadata(metadata);
-  const fallback = readPathFallback(filePath, rootPath);
+  const fallback = readPathFallback(filePath, rootPath, text(common.title));
   const releaseDate = extractReleaseDateTag(common);
   const releaseYear = /^\d{4}/.exec(releaseDate ?? "")?.[0] || "";
   const artist = resolveRecordArtistInfo(common, fallback.artistName, releaseYear);
@@ -411,6 +419,7 @@ function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPa
     albumFromFolder: !taggedAlbum && fallback.albumName !== "Unknown Album",
     trackMbid,
     releaseTrackMbid: normalizeMbid(common.mbReleaseTrackId),
+    isrc: readIsrc(common.isrcs),
     trackArtistName: trackArtistCreditFromTags(common.artist, common.artists),
     trackArtistMbids: artistMbidsFromTag(common.mbArtistId),
     title,
