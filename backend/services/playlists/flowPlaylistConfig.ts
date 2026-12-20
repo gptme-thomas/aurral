@@ -1,4 +1,5 @@
 import { organizeTracks } from "./smartOrganize.ts";
+import { pinnedLibraryFileId } from "./libraryTrackPin.ts";
 import * as v from "valibot";
 import { smartRecipeSchema } from "../../../lib/smartPlaylist.ts";
 import { randomBytes, randomUUID } from "crypto";
@@ -37,6 +38,7 @@ import { hasPermission } from "../../../lib/permissions.ts";
 import type { RequestUser } from "../../middleware/requestUser.ts";
 import type {
   FlowsRow,
+  LibraryMediaFilesRow,
   PlaylistsRevisionRow,
   PlaylistsRow,
   PlaylistTracksRow,
@@ -407,6 +409,15 @@ const bumpRevisionStmt = db.prepare(
 const readRevisionStmt = db.prepare<[], Pick<PlaylistsRevisionRow, "revision">>(
   "SELECT revision FROM playlists_revision WHERE id = 1",
 );
+type FileMembership = Pick<PlaylistTracksRow, "playlist_id" | "membership_id" | "library_album_id">;
+const fileMembershipsStmt = db.prepare<[number, number | null], FileMembership>(`
+  SELECT playlist_id, membership_id, library_album_id FROM playlist_tracks
+  WHERE library_track_id = ? AND (library_album_id IS ? OR library_album_id IS NULL)
+`);
+const moveFileMembershipStmt = db.prepare<[number, number, string, string]>(`
+  UPDATE playlist_tracks SET library_track_id = ?, library_album_id = ?
+  WHERE playlist_id = ? AND membership_id = ?
+`);
 
 const selectFlowsStmt = db.prepare<[], FlowsRow>(
   "SELECT * FROM flows ORDER BY position, created_at, id",
@@ -1034,6 +1045,24 @@ function mergeStaticPlaylistTracks(
 export const flowPlaylistConfig = {
   getRevision() {
     return readRevisionStmt.get()?.revision ?? 0;
+  },
+
+  membershipsForLibraryFile(media: LibraryMediaFilesRow) {
+    if (!media.available || media.source === "flow") return [];
+    const rows = fileMembershipsStmt.all(media.track_id, media.album_id);
+    if (!rows.length) return rows;
+    const pinned = pinnedLibraryFileId(media.track_id, media.album_id);
+    const fallback = pinnedLibraryFileId(media.track_id, null);
+    return rows.filter((row) => (row.library_album_id == null ? fallback : pinned) === media.id);
+  },
+
+  moveFileMemberships(rows: FileMembership[], trackId: number, albumId: number) {
+    if (!rows.length) return;
+    for (const row of rows) {
+      moveFileMembershipStmt.run(trackId, albumId, row.playlist_id, row.membership_id);
+    }
+    bumpRevisionStmt.run();
+    invalidateFlowPlaylistConfigCache();
   },
 
   replaceFlows(flows: unknown) {

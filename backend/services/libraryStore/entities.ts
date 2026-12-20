@@ -1152,10 +1152,17 @@ export function followLibraryFileIdentity(
   const track = db
     .prepare<[number], LibraryTracksRow>("SELECT * FROM library_tracks WHERE id = ?")
     .get(media.track_id);
+  const oldAlbumKey = album?.identity_key;
+  const oldTrackKey = track?.identity_key;
   const before = {
     albumId: media.album_id,
     trackId: media.track_id,
-    named: isNameKey(album?.identity_key) || isNameKey(track?.identity_key),
+    named: isNameKey(oldAlbumKey) || isNameKey(oldTrackKey),
+    // Rekeying can delete either row and clear its playlist references before the upsert.
+    memberships:
+      oldAlbumKey !== albumKey || oldTrackKey !== trackKey
+        ? flowPlaylistConfig.membershipsForLibraryFile(media)
+        : [],
   };
   if (album && shouldRekeyNamedAlbum(album, artistId, albumKey, albumTitle)) {
     rekeyLibraryAlbum(album.id, albumKey);
@@ -1170,11 +1177,12 @@ export function followLibraryFileIdentity(
 // untagged album or track it was on. Rows with MusicBrainz IDs may be a
 // wanted album's, so they keep theirs.
 export function releaseLibraryFileRows(
-  before: { named: boolean; albumId: number | null; trackId: number },
+  before: ReturnType<typeof followLibraryFileIdentity>,
   after: { albumId: number; trackId: number },
 ) {
-  if (!before.named || !before.albumId) return;
   if (before.albumId === after.albumId && before.trackId === after.trackId) return;
+  flowPlaylistConfig.moveFileMemberships(before.memberships, after.trackId, after.albumId);
+  if (!before.named || !before.albumId) return;
   unlinkLibraryAlbumTrackWithoutMedia(before.albumId, before.trackId);
   if (before.albumId !== after.albumId)
     unlinkLibraryAlbumTrackWithoutMedia(before.albumId, after.trackId);
