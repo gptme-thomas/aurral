@@ -1,5 +1,7 @@
 import "../helpers/unpacedMetadata.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
+import { flowPlaylistConfig } from "../../backend/services/playlists/flowPlaylistConfig.ts";
+import { pinnedLibraryPath } from "../../backend/services/playlists/libraryTrackPin.ts";
 import { resumePausedServices } from "../../backend/services/apiClients/outagePause.ts";
 import { stubMissingMusicbrainz } from "../helpers/stubFetch.ts";
 import type * as Rows from "../../backend/db/rows.ts";
@@ -24,6 +26,7 @@ import {
 import {
   buildFallbackIdentityKey,
   getLibraryAlbumsToList,
+  getLibraryMediaFile,
   linkLibraryAlbumTrack,
   reconcileLibraryAlbums,
   removeLibraryTrackIfNoAvailableMedia,
@@ -921,6 +924,107 @@ test("a configured scan resolves untagged artists only on one unambiguous MusicB
 
 const uuid = (group: string, index: number) =>
   `${group}-0000-4000-8000-${String(index).padStart(12, "0")}`;
+
+test.for([false, true])(
+  "playlist entries follow a reconciled file (track shared with another album: %s)",
+  (shared, t) => {
+    const artist = upsertLibraryArtist({
+      identityKey: "name:artist:playlist-fold",
+      name: "Playlist Fold",
+    });
+    const title = shared ? "Shared" : "Single";
+    const local = upsertLibraryTrack({
+      identityKey: "name:track:playlist-fold:" + title,
+      title,
+      artistName: artist.name,
+    });
+    const addFile = (n: number) => {
+      const group = uuid("aa117799", n);
+      const album = upsertLibraryAlbum({
+        identityKey: `release-group:${group}`,
+        releaseGroupMbid: group,
+        artistId: artist.id,
+        title: `Collection ${n}`,
+      });
+      const link = { albumId: album.id, trackId: local.id };
+      linkLibraryAlbumTrack({ ...link, discNumber: 1, trackNumber: 1 });
+      const file = { source: "readonly", path: `/music/Collection ${n}/01 ${title}.flac` };
+      upsertLibraryMediaFile({
+        ...link,
+        ...file,
+        format: "flac",
+        durationMs: 201000,
+        available: true,
+      });
+      return { album, file };
+    };
+    const { album, file } = addFile(shared ? 2 : 1);
+    const other = shared ? addFile(3) : null;
+    const entry = {
+      artistName: artist.name,
+      trackName: title,
+      libraryTrackId: local.id,
+      libraryAlbumId: album.id,
+    };
+    const tracks = [entry, { artistName: "Another Artist", trackName: "Another Song" }];
+    const playlist = flowPlaylistConfig.createStaticPlaylist({ name: title, tracks });
+    const second = flowPlaylistConfig.createStaticPlaylist({
+      name: title + " again",
+      tracks: [{ ...entry, libraryAlbumId: other?.album.id }],
+    });
+    t.onTestFinished(() => {
+      flowPlaylistConfig.deleteStaticPlaylist(playlist.id);
+      flowPlaylistConfig.deleteStaticPlaylist(second.id);
+      deleteIndexedFile(file.source, file.path);
+      if (other) deleteIndexedFile(other.file.source, other.file.path);
+      removeArtistsNamed(artist.name);
+    });
+    const read = (id: string) => requireValue(flowPlaylistConfig.getStaticPlaylist(id)).tracks;
+    flowPlaylistConfig.getStaticPlaylists();
+    const before = read(playlist.id);
+    assert.equal(before.length, 2);
+    const revision = flowPlaylistConfig.getRevision();
+    const recordingId = uuid("aa117799", shared ? 5 : 4);
+    storeLibraryAlbumTrackList(album.id, {
+      release: {
+        id: uuid("aa117799", shared ? 7 : 6),
+        title: album.title,
+        tracks: [
+          {
+            id: recordingId,
+            recordingId,
+            oldRecordingIds: [],
+            title,
+            mediumNumber: 1,
+            trackNumber: 1,
+            trackPosition: 1,
+            durationMs: 201000,
+            artistId: null,
+            credits: [],
+          },
+        ],
+      },
+    });
+    reconcileLibraryAlbums();
+    const target = requireValue(getLibraryMediaFile(file)).track_id;
+    assert.notEqual(target, local.id);
+    const expected = before.map((track) =>
+      track.libraryTrackId === local.id ? { ...track, libraryTrackId: target } : track,
+    );
+    assert.deepEqual(read(playlist.id), expected);
+    assert.equal(read(second.id)[0]?.libraryTrackId, other ? local.id : target);
+    assert.equal(pinnedLibraryPath(requireValue(read(playlist.id)[0])), file.path);
+    assert.equal(
+      pinnedLibraryPath(requireValue(read(second.id)[0])),
+      other?.file.path ?? file.path,
+    );
+    const updated = flowPlaylistConfig.getRevision();
+    assert.ok(updated > revision);
+    reconcileLibraryAlbums();
+    assert.equal(flowPlaylistConfig.getRevision(), updated);
+    assert.deepEqual(read(playlist.id), expected);
+  },
+);
 
 type TestRelease = {
   id: string;
