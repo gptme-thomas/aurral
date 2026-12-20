@@ -7,6 +7,7 @@ import { watch } from "node:fs";
 import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { parseFile } from "music-metadata";
+import { updateFile } from "music-metadata/node";
 
 import {
   setupIsolatedBackend,
@@ -38,6 +39,7 @@ const [
   { libraryScanQueue },
   { processSourcePipelinePayload, resolveTrack },
   { youtubeSongSearch },
+  { approveBlockedJob },
 ] = await setupIsolatedBackend(
   "download-review-routing",
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
@@ -56,6 +58,7 @@ const [
   () => import("../../backend/services/jobs/queues.ts"),
   () => import("../../backend/services/download/sourcePipeline.ts"),
   () => import("../../backend/services/apiClients/youtube.ts"),
+  () => import("../../backend/services/downloadJobs/blockedJobReview.ts"),
 );
 
 const { blockPipelineJobForReview, finalizePipelineJobSuccess } = pipelineHelpersModule;
@@ -612,7 +615,10 @@ test("upgrade duration mismatches remain available for review", async () => {
   await access(candidatePath);
 });
 
-test("deemix drops its queue entry once a track it finished goes to review", async (t) => {
+test.for([
+  { name: "a verified track", durationMs: 1000, review: false },
+  { name: "a track approved after review", durationMs: 15000, review: true },
+])("deemix keeps the release year for $name and drops the queue entry", async (testCase, t) => {
   useOnlySources(t, "deemix");
   const removed: (string | null)[] = [];
   const filePath = path.join(
@@ -621,6 +627,7 @@ test("deemix drops its queue entry once a track it finished goes to review", asy
     "Artist Name - Correct Track.mp3",
   );
   await writeOneSecondMp3(filePath);
+  await updateFile(filePath, { date: "2020" });
   const server = await createMockHttpServer((req, res) => {
     req.resume();
     const url = new URL(req.url!, "http://deemix.test");
@@ -636,8 +643,19 @@ test("deemix drops its queue entry once a track it finished goes to review", asy
     dbOps.updateSettings({
       integrations: { deemix: { enabled: true, url: server.url, bitrate: 1 } },
     });
-    const jobId = addDurationMismatchJob("deemix-review");
-    assert.ok(jobId != null);
+    const jobId = createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "Artist Name",
+        trackName: "Correct Track",
+        albumName: "Album Name",
+        durationMs: testCase.durationMs,
+        releaseYear: 2024,
+        trackNumber: 1,
+      },
+      "deemix-review",
+    );
+    downloadTracker.setDownloading(jobId);
     downloadTracker.updateDownloadMetadata(jobId, {
       downloadSource: "deemix",
       downloadClient: "deemix",
@@ -660,8 +678,16 @@ test("deemix drops its queue entry once a track it finished goes to review", asy
     while (isStepFrom(step, "deemix")) step = await processPipelinePayload(step);
 
     assert.equal(step, null);
-    await assertReviewable(jobId, "deemix");
     assert.deepEqual(removed, ["track_1_1"]);
+    if (testCase.review) {
+      await assertReviewable(jobId, "deemix");
+      assert.equal((await approveBlockedJob(jobId)).status, 200);
+    }
+    const job = trackedJob(downloadTracker, jobId);
+    assert.equal(job.status, "done");
+    assert.ok(job.finalPath);
+    const { common } = await parseFile(job.finalPath);
+    assert.equal(common.year, 2020);
   } finally {
     await server.close();
   }

@@ -11,6 +11,7 @@ import { logger, safeLogDiagnostic } from "./logger.ts";
 import {
   AURRAL_IDENTITY_TAG,
   readAudioTags,
+  readAudioTagsForPlanning,
   releaseEditionTags,
   writeAudioTags,
   type AudioTagField,
@@ -537,7 +538,7 @@ export async function writeImportedFileMetadata(
   { source = "download", jobId = null }: { source?: string; jobId?: string | number | null } = {},
 ) {
   try {
-    await writeAudioMetadata(filePath, metadata);
+    await writeAudioMetadata(filePath, metadata, { source });
   } catch (error) {
     logger.warn(source, "Failed to write audio metadata after import", {
       jobId,
@@ -733,14 +734,37 @@ function resolveDownloadEditionFields(
   };
 }
 
-// A compilation's tracks keep their own performer as the artist. The download
-// job knows which track it fetched, so its identity replaces the uploader's.
+async function matchesDeemixRelease(filePath: string, metadata: DownloadTrackFields) {
+  if (!metadata.releaseMbid || !metadata.trackMbid) return false;
+  const tags = await readAudioTagsForPlanning(filePath, { probeWritable: false });
+  if (tags.releaseMbid !== metadata.releaseMbid) return false;
+  if (tags.releaseGroupMbid && metadata.albumMbid && tags.releaseGroupMbid !== metadata.albumMbid)
+    return false;
+  return (
+    !tags.recordingMbid ||
+    tags.recordingMbid === metadata.trackMbid ||
+    metadata.recordingMbidAliases?.includes(tags.recordingMbid) === true
+  );
+}
+
 export async function writeAudioMetadata(
   filePath: string,
   fields: DownloadTrackFields = {},
-  { cover = null }: { cover?: { data: Uint8Array; format: string } | null } = {},
+  { source, cover }: { source?: string; cover?: { data: Uint8Array; format: string } | null } = {},
 ) {
   const metadata = withJobRelease(fields);
+  const performer = isVariousArtistsCredit(metadata.artistName, metadata.artistMbid)
+    ? metadata.artistAliases?.[0]
+    : null;
+  const fillOnly = source === "deemix";
+  // A recording match can come from a different Deezer edition than the job requested.
+  if (fillOnly && !(await matchesDeemixRelease(filePath, metadata))) {
+    return writeAudioTags(
+      filePath,
+      { title: metadata.trackName, artist: performer || metadata.artistName },
+      { fillOnly },
+    );
+  }
   const albumLookup = await lookupAlbumInfo(metadata.albumMbid, {
     withFallbackReleases: Boolean(metadata.releaseMbid && metadata.trackMbid),
   });
@@ -748,9 +772,6 @@ export async function writeAudioMetadata(
   const release = findAlbumRelease(album, metadata.releaseMbid);
   const track = findReleaseTrack(release, metadata);
   const credit = creditFromReleaseTrack(album, track);
-  const performer = isVariousArtistsCredit(metadata.artistName, metadata.artistMbid)
-    ? metadata.artistAliases?.[0]
-    : null;
   const mainAlbumArtist = resolveMainAlbumArtist(album, metadata);
   const isCompilation = isVariousArtistsCredit(
     mainAlbumArtist.albumArtist,
@@ -787,6 +808,8 @@ export async function writeAudioMetadata(
       genres: genreDecision.genres,
       ...editionFields.values,
     },
-    { identity: buildAurralIdentity(metadata), clear, cover },
+    fillOnly
+      ? { fillOnly }
+      : { identity: buildAurralIdentity(metadata), clear, cover, unresolvedEdition: !release },
   );
 }
