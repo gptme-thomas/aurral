@@ -64,6 +64,7 @@ export const API_FEATURES = [
   "pluginSearch",
   "pluginPlayerControl",
   "playlistTrackAddedAt",
+  "playlistFolders",
   "supporterKeys",
   "supporterLogo",
   "logTriageKeys",
