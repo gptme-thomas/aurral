@@ -5,8 +5,8 @@ const positiveId = (value: unknown) => {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 };
 
-const fileForTrack = db.prepare<[number, number | null], { path: string }>(`
-  SELECT path FROM library_media_files
+const fileForTrack = db.prepare<[number, number | null], { id: number; path: string }>(`
+  SELECT id, path FROM library_media_files
   WHERE track_id = ? AND available = 1 AND source != 'flow'
   ORDER BY (album_id IS ?) DESC, (source = 'aurral') DESC, path
   LIMIT 1
@@ -22,6 +22,10 @@ const filesForTracksStmt = db.prepare<
   WHERE media.track_id = wanted.value AND media.available = 1 AND media.source != 'flow'
   ORDER BY (media.source = 'aurral') DESC, media.path
 `);
+
+export function pinnedLibraryFileId(trackId: number, albumId: number | null) {
+  return fileForTrack.get(trackId, albumId)?.id;
+}
 
 export function pinnedLibraryPath(track: { libraryTrackId?: unknown; libraryAlbumId?: unknown }) {
   const trackId = positiveId(track.libraryTrackId);

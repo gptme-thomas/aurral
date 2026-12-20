@@ -1,5 +1,7 @@
 import "../helpers/unpacedMetadata.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
+import { flowPlaylistConfig } from "../../backend/services/playlists/flowPlaylistConfig.ts";
+import { pinnedLibraryPath } from "../../backend/services/playlists/libraryTrackPin.ts";
 import { resumePausedServices } from "../../backend/services/apiClients/outagePause.ts";
 import { stubMissingMusicbrainz } from "../helpers/stubFetch.ts";
 import type * as Rows from "../../backend/db/rows.ts";
@@ -47,6 +49,7 @@ import { writeAudioCover } from "../../backend/services/audioTags.ts";
 import { getQualityState } from "../../backend/services/qualityProfileModel.ts";
 import { libraryManager } from "../../backend/services/libraryManager.ts";
 import { downloadTracker } from "../../backend/services/downloadJobs/downloadTracker.ts";
+import { collectPlaylistFileTracks } from "../../backend/services/playlists/playlistFileTracks.ts";
 import { setLibraryManagement } from "../../backend/services/libraryManagementStore.ts";
 import { dbOps } from "../../backend/db/helpers/index.ts";
 import {
@@ -3924,6 +3927,100 @@ test("an artist an older scan keyed by another service's ID becomes unlinked, ke
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test.for(["single file", "shared recording", "unchanged file"])(
+  "a static playlist follows a rescanned file (%s)",
+  async (scenario, t) => {
+    const shared = scenario === "shared recording";
+    const root = await mkdtemp(path.join(tmpdir(), "aurral-playlist-rescan-"));
+    const artist = `Playlist Rescan ${process.pid}`;
+    const source = `test-playlist-rescan-${process.pid}`;
+    const file = path.join(root, "Song.flac");
+    const other = path.join(root, "Another album.flac");
+    const scan = () => scanMusicRoot({ rootPath: root, source, force: true });
+    const media = () => requireValue(fileRows(source, file));
+    t.onTestFinished(async () => {
+      deleteIndexedFile(source, file);
+      if (shared) deleteIndexedFile(source, other);
+      removeArtistsNamed(artist);
+      await rm(root, { recursive: true, force: true });
+    });
+    const tags = { ARTIST: artist, TITLE: "Song", TRACKNUMBER: 1 };
+    const recording = { ...tags, MUSICBRAINZ_TRACKID: uuid("abd91234", 1) };
+    const newTags = { ...tags, ALBUM: "New" };
+    if (scenario === "unchanged file") {
+      await makeTrack(file, newTags);
+      const previous = untagged(artist, "Old", tags.TITLE);
+      await scanMusicRoot({
+        rootPath: root,
+        source,
+        metadataReader: async () => ({
+          ...previous,
+          common: {
+            ...previous.common,
+            mbRecordingId: recording.MUSICBRAINZ_TRACKID,
+            mbReleaseGroupId: uuid("abd91234", 2),
+          },
+        }),
+      });
+    } else {
+      await makeTrack(file, { ...recording, ALBUM: "Old" });
+      if (shared) await makeTrack(other, { ...recording, ALBUM: "Other" });
+      await scan();
+    }
+    const old = media();
+    const add = (albumId?: number | null) =>
+      flowPlaylistConfig.createStaticPlaylist({
+        name: artist,
+        tracks: [
+          {
+            artistName: artist,
+            trackName: "Song",
+            libraryTrackId: old.trackId,
+            libraryAlbumId: albumId,
+          },
+        ],
+      });
+    const playlist = add(old.albumId);
+    const second = shared ? add(requireValue(fileRows(source, other)).albumId) : null;
+    const unpinned = add();
+    t.onTestFinished(() => {
+      flowPlaylistConfig.deleteStaticPlaylist(playlist.id);
+      if (second) flowPlaylistConfig.deleteStaticPlaylist(second.id);
+      flowPlaylistConfig.deleteStaticPlaylist(unpinned.id);
+    });
+    const paths = async (id = playlist.id) =>
+      (await collectPlaylistFileTracks(id)).map((entry) => entry.path);
+    flowPlaylistConfig.getStaticPlaylists();
+    if (second) assert.deepEqual(await paths(second.id), [other]);
+    assert.deepEqual(await paths(unpinned.id), [shared ? other : file]);
+    assert.deepEqual(await paths(), [file]);
+    const revision = flowPlaylistConfig.getRevision();
+    if (scenario !== "unchanged file") await makeTrack(file, newTags);
+    await scan();
+    const moved = media();
+    assert.notEqual(moved.albumId, old.albumId);
+    assert.notEqual(moved.trackId, old.trackId);
+    const current = requireValue(flowPlaylistConfig.getStaticPlaylist(playlist.id)).tracks;
+    assert.equal(pinnedLibraryPath(requireValue(current[0])), file);
+    assert.deepEqual(
+      current,
+      playlist.tracks.map((track) => ({
+        ...track,
+        libraryTrackId: moved.trackId,
+        libraryAlbumId: moved.albumId,
+      })),
+    );
+    assert.deepEqual(await paths(), [file]);
+    assert.ok(flowPlaylistConfig.getRevision() > revision);
+    if (second) assert.deepEqual(await paths(second.id), [other]);
+    assert.deepEqual(await paths(unpinned.id), [shared ? other : file]);
+    const updated = flowPlaylistConfig.getRevision();
+    await scan();
+    assert.deepEqual(await paths(), [file]);
+    assert.equal(flowPlaylistConfig.getRevision(), updated);
+  },
+);
 
 test("a file retagged onto another album leaves no empty track or album behind", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "aurral-library-retagged-"));
