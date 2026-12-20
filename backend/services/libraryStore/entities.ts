@@ -5,6 +5,7 @@ import {
   syncTrackGenreIndex,
 } from "../../config/library-genre-index.ts";
 import { emitPluginEvent } from "../plugins/pluginEvents.ts";
+import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import {
   clearLibraryManagement,
   invalidateLibraryManagementCache,
@@ -886,6 +887,7 @@ export function rekeyLibraryTrack(trackId: number, identityKey: string | null) {
       db.prepare<[number, number]>(
         "UPDATE library_media_files SET track_id = ? WHERE track_id = ?",
       ).run(target.id, id);
+      flowPlaylistConfig.moveLibraryTrackReferences(id, target.id);
       if (track.monitored === 1)
         db.prepare<[number]>("UPDATE library_tracks SET monitored = 1 WHERE id = ?").run(target.id);
       if (track.artist_mbid && !target.artist_mbid) {
@@ -1335,6 +1337,7 @@ export function becomeAlbumTrack(
     return;
   }
   moveAlbumFilesStmt.run(match.id, now(), track.id, albumId);
+  flowPlaylistConfig.moveLibraryTrackReferences(track.id, match.id, albumId);
   syncLibrarySearchTrack(track.id);
 }
 

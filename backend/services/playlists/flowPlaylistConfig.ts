@@ -571,6 +571,10 @@ const libraryMediaByJobsStmt = db.prepare<
   JOIN library_media_files AS media ON media.path = job.final_path AND media.available = 1
   ORDER BY job.id, (media.source != 'flow') DESC, (media.source = 'aurral') DESC, media.id
 `);
+const moveLibraryTrackReferencesStmt = db.prepare<[number, number, number | null, number | null]>(`
+  UPDATE playlist_tracks SET library_track_id = ?
+  WHERE library_track_id = ? AND (? IS NULL OR library_album_id = ?)
+`);
 const linkLibraryTrackForJobStmt = db.prepare<[number, number | null, string]>(`
   UPDATE playlist_tracks
   SET library_track_id = ?, library_album_id = coalesce(?, library_album_id)
@@ -1040,6 +1044,13 @@ export const flowPlaylistConfig = {
   replaceStaticPlaylists(playlists: unknown) {
     const list = Array.isArray(playlists) ? playlists.filter(isRecord) : [];
     replaceStaticPlaylistsTx(list);
+  },
+
+  moveLibraryTrackReferences(from: number, to: number, albumId: number | null = null) {
+    if (moveLibraryTrackReferencesStmt.run(to, from, albumId, albumId).changes) {
+      bumpRevisionStmt.run();
+      invalidateFlowPlaylistConfigCache();
+    }
   },
 
   linkLibraryTrackForJob(

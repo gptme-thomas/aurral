@@ -174,6 +174,7 @@ const PLAYLIST_CACHE_QUEUES = new Set([
   "flow-run",
   "playback",
   "library-files",
+  "library-scan",
   "system-task",
   "playlist-mbid-enrichment",
 ]);
