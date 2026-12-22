@@ -2,6 +2,8 @@ import path from "path";
 import fs from "fs/promises";
 import { downloadTracker, type DownloadJob } from "./downloadTracker.ts";
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
+import { contractSource } from "../download/nativeSources.ts";
+import { resolveDelivery } from "./deliveredTrack.ts";
 import { getActiveDownloadAttemptId, withPipelineCommitLock } from "./downloadCancellation.ts";
 import { buildTrackDestination, resolveDownloadRoot } from "../downloadPaths.ts";
 import {
@@ -63,12 +65,18 @@ export async function approveBlockedJob(jobId: string) {
   const albumDir = sanitizePathPart(job.albumName, "Unknown Album");
   const artistDir = sanitizePathPart(job.artistName, "Unknown Artist");
   const playlistId = job.playlistId || job.playlistType;
-  const destination = buildTrackDestination(playlistId, artistDir, albumDir, {
-    ephemeral: Boolean(flowPlaylistConfig.getFlow(playlistId)),
-    album: job,
-  });
+  const requested = {
+    track: buildResolvedJobTrack(job),
+    destination: buildTrackDestination(playlistId, artistDir, albumDir, {
+      ephemeral: Boolean(flowPlaylistConfig.getFlow(playlistId)),
+      album: job,
+    }),
+  };
+  const { track, destination } = job.upgradeForJobId
+    ? requested
+    : await resolveDelivery(contractSource(job.downloadSource), sourcePath, requested);
   const finalDir = joinUnderRoot(resolveDownloadRoot(), destination);
-  const finalName = buildTrackFileName(job, ext || ".mp3");
+  const finalName = buildTrackFileName(track, ext || ".mp3");
   const committed = await withPipelineCommitLock(
     {
       jobId: job.id,
@@ -79,7 +87,7 @@ export async function approveBlockedJob(jobId: string) {
     async () => {
       if (!getBlockedJob(job.id)) return null;
       const committedPath = await commitDownloadedFile(sourcePath, path.join(finalDir, finalName));
-      await writeImportedFileMetadata(committedPath, buildResolvedJobTrack(job), {
+      await writeImportedFileMetadata(committedPath, track, {
         source: job.downloadSource || "downloads",
         jobId: job.id,
       });

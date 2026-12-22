@@ -16,6 +16,7 @@ import {
   type DownloadJob,
   type PipelineStep,
 } from "../downloadJobs/downloadTracker.ts";
+import { resolveDelivery } from "../downloadJobs/deliveredTrack.ts";
 import { deferForInactiveOwner } from "../downloadJobs/playlistOwnerStatus.ts";
 import { AURRAL_FLOWS_DIR, resolveDownloadRoot } from "../downloadPaths.ts";
 import { readOnlyFolderPaths } from "../libraryFolders.ts";
@@ -1347,15 +1348,23 @@ async function commitValidatedDownload({
   shared: () => boolean;
   quality: Awaited<ReturnType<typeof validateDownloadedTrackFile>>["quality"];
 }) {
-  const finalDir = joinUnderRoot(resolveDownloadRoot(), String(payload.destination || "").trim());
+  const requested = {
+    track: resolvedTrack,
+    destination: String(payload.destination || "").trim(),
+  };
+  // An upgrade stays on the album of the file it replaces.
+  const delivery =
+    inPlace || payload.upgradeForJobId
+      ? requested
+      : await resolveDelivery(source, filePath, requested);
   const finalPath = path.join(
-    finalDir,
-    buildTrackFileName(job, path.extname(filePath).toLowerCase() || ".flac"),
+    joinUnderRoot(resolveDownloadRoot(), delivery.destination),
+    buildTrackFileName(delivery.track, path.extname(filePath).toLowerCase() || ".flac"),
   );
   const cover = inPlace ? null : await resolveTrackCover(source, candidate);
   const committed = await withPipelineCommitLock(payload, async () => {
     if (!inPlace) {
-      await writeAudioMetadata(filePath, resolvedTrack, { cover });
+      await writeAudioMetadata(filePath, delivery.track, { cover });
       recordTrackJobMoving(job);
     }
     const committedFinalPath = inPlace

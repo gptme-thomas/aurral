@@ -6,7 +6,7 @@ import path from "node:path";
 import { watch } from "node:fs";
 import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { parseFile } from "music-metadata";
+import { parseFile, updateFile } from "music-metadata/node";
 
 import {
   setupIsolatedBackend,
@@ -38,6 +38,8 @@ const [
   { libraryScanQueue },
   { processSourcePipelinePayload, resolveTrack },
   { youtubeSongSearch },
+  { applyMetadataEnrichment },
+  { readAurralIdentity },
 ] = await setupIsolatedBackend(
   "download-review-routing",
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
@@ -56,6 +58,8 @@ const [
   () => import("../../backend/services/jobs/queues.ts"),
   () => import("../../backend/services/download/sourcePipeline.ts"),
   () => import("../../backend/services/apiClients/youtube.ts"),
+  () => import("../../backend/services/libraryFileScanner.ts"),
+  () => import("../../backend/services/downloadUtils.ts"),
 );
 
 const { blockPipelineJobForReview, finalizePipelineJobSuccess } = pipelineHelpersModule;
@@ -665,6 +669,168 @@ test("deemix drops its queue entry once a track it finished goes to review", asy
   } finally {
     await server.close();
   }
+});
+
+const REQUESTED_IDS = {
+  artistMbid: "381086ea-f511-4aba-bdf9-71c753dc5077",
+  albumMbid: "1d1b6b93-1b3c-4ac6-ad2b-a4bdbc5ae1b5",
+  trackMbid: "5d7d5e5b-3e0a-4b83-9a43-6b2fa2a1d6a1",
+};
+
+async function writeDeliveredMp3(filePath: string, album: string) {
+  await writeOneSecondMp3(filePath);
+  await updateFile(filePath, {
+    album,
+    albumArtist: "Various Artists",
+    compilation: true,
+    date: "2020",
+    trackNumber: 8,
+    trackTotal: 12,
+  });
+}
+
+function addAlbumTrackJob(fields: Record<string, unknown> = {}) {
+  const jobId = createTrackedJob(
+    downloadTracker,
+    {
+      artistName: "Artist Name",
+      trackName: "Correct Track",
+      albumName: "Requested Album",
+      releaseYear: "2024",
+      trackNumber: 3,
+      durationMs: 1000,
+      ...fields,
+    },
+    "library",
+  );
+  downloadTracker.setDownloading(jobId);
+  return jobId;
+}
+
+async function downloadFromDeemix(jobId: string, album: string) {
+  const filePath = path.join(process.env.DOWNLOAD_FOLDER!, "deemix-delivered", `${jobId}.mp3`);
+  await writeDeliveredMp3(filePath, album);
+  const track = {
+    id: 42,
+    title: "Correct Track",
+    duration: 1,
+    link: "https://www.deezer.com/track/42",
+    artist: { name: "Artist Name" },
+    album: { id: 7, title: album },
+  };
+  let queued = false;
+  const server = await createMockHttpServer((req, res) => {
+    req.resume();
+    const { pathname } = new URL(req.url!, "http://deemix.test");
+    if (pathname === "/api/addToQueue") queued = true;
+    const queue = queued
+      ? { track_42_1: { status: "completed", files: [{ path: filePath }] } }
+      : {};
+    const responses: Record<string, unknown> = {
+      "/api/connect": { autologin: false, deezerAvailable: "yes" },
+      "/api/search": { data: [track], total: 1 },
+      "/api/getQueue": { queue },
+    };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(responses[pathname] ?? { result: true }));
+  });
+  try {
+    dbOps.updateSettings({
+      integrations: { deemix: { enabled: true, url: server.url, bitrate: 1 } },
+    });
+    let step: Awaited<ReturnType<typeof processPipelinePayload>> = {
+      phase: "search",
+      source: "deemix",
+      jobId,
+      destination: "Artist Name/Requested Album",
+    };
+    while (isStepFrom(step, "deemix")) step = await processPipelinePayload(step);
+  } finally {
+    await server.close();
+  }
+  const job = trackedJob(downloadTracker, jobId);
+  assert.equal(job.status, "done", String(job.error));
+  return job;
+}
+
+const libraryPath = (filePath: string | null | undefined) =>
+  String(filePath).split(path.sep).slice(-3).join("/");
+
+async function assertDeliveredAlbum(filePath: string) {
+  const metadata = await parseFile(filePath);
+  const { common } = metadata;
+  assert.equal(common.album, "Delivered Album");
+  assert.equal(common.albumArtist, "Various Artists");
+  assert.equal(common.compilation, true);
+  assert.equal(common.artist, "Artist Name");
+  assert.equal(common.year, 2020);
+  assert.equal(common.trackNumber, 8);
+  assert.equal(common.trackTotal, 12);
+  assert.equal(common.mbReleaseGroupId, undefined);
+  assert.equal(common.mbRecordingId, REQUESTED_IDS.trackMbid);
+  assert.deepEqual(readAurralIdentity(metadata), {
+    artistMbid: REQUESTED_IDS.artistMbid,
+    trackMbid: REQUESTED_IDS.trackMbid,
+  });
+}
+
+test("a deemix track from another album is filed and tagged as the album it came from", async (t) => {
+  useOnlySources(t, "deemix");
+  const job = await downloadFromDeemix(addAlbumTrackJob(REQUESTED_IDS), "Delivered Album");
+
+  assert.equal(job.albumName, "Requested Album");
+  assert.equal(libraryPath(job.finalPath), "Artist Name/Delivered Album/08 - Correct Track.mp3");
+  await assertDeliveredAlbum(job.finalPath);
+
+  const scanned = applyMetadataEnrichment(await parseFile(job.finalPath), { ...job });
+  assert.equal(scanned.common?.album, "Delivered Album");
+  assert.equal(scanned.common?.mbReleaseGroupId, undefined);
+  assert.equal(scanned.common?.mbReleaseId, undefined);
+  assert.equal(scanned.common?.mbRecordingId, REQUESTED_IDS.trackMbid);
+  await rm(job.finalPath);
+});
+
+test("a deemix track from the requested album keeps the request's tags when Deezer spells it differently", async (t) => {
+  useOnlySources(t, "deemix");
+  const job = await downloadFromDeemix(addAlbumTrackJob(), "Requested Album (Deluxe Edition)");
+
+  assert.equal(libraryPath(job.finalPath), "Artist Name/Requested Album/03 - Correct Track.mp3");
+  const { common } = await parseFile(job.finalPath);
+  assert.equal(common.album, "Requested Album");
+  assert.equal(common.year, 2024);
+  assert.equal(common.trackNumber, 3);
+});
+
+test("approving a held deemix track from another album files it as that album", async () => {
+  const { approveBlockedJob } =
+    await import("../../backend/services/downloadJobs/blockedJobReview.ts");
+  const jobId = addAlbumTrackJob({ ...REQUESTED_IDS, durationMs: 15000 });
+  const held = path.join(isolatedState.baseDir, "deemix-held", `${jobId}.mp3`);
+  await writeDeliveredMp3(held, "Delivered Album");
+  downloadTracker.updateDownloadMetadata(jobId, { downloadSource: "deemix", releaseGuid: "42" });
+  downloadTracker.setBlocked(jobId, "downloaded file is shorter than the requested track", held);
+
+  assert.equal((await approveBlockedJob(jobId)).status, 200);
+  const { finalPath } = trackedJob(downloadTracker, jobId);
+  assert.equal(libraryPath(finalPath), "Artist Name/Delivered Album/08 - Correct Track.mp3");
+  await assertDeliveredAlbum(String(finalPath));
+});
+
+test("only a source that tags the album it took a track from can file it elsewhere", async () => {
+  const { resolveDelivery } = await import("../../backend/services/downloadJobs/deliveredTrack.ts");
+  const filePath = path.join(isolatedState.baseDir, "uploader-tags.mp3");
+  await writeDeliveredMp3(filePath, "Delivered Album");
+  const requested = {
+    track: { artistName: "Artist Name", albumName: "Requested Album" },
+    destination: "Artist Name/Requested Album",
+  };
+  for (const source of [usenetSource, ytdlpSource, null]) {
+    assert.equal(await resolveDelivery(source, filePath, requested), requested, source?.id);
+  }
+  const flow = { ...requested, destination: "_flows/mix/Artist Name/Requested Album" };
+  const delivered = await resolveDelivery(deemixSource, filePath, flow);
+  assert.equal(delivered.track.albumName, "Delivered Album");
+  assert.equal(delivered.destination, flow.destination);
 });
 
 test("Soulseek tries the other candidates before sending a file to review", async (t) => {

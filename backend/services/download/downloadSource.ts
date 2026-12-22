@@ -105,10 +105,13 @@ export const NATIVE_SOURCE_IDS = ["deemix", "qbittorrent", "tidarr", "usenet", "
 // `inFlight`, like every plugin, gets a `status` call per pending id every 15
 // seconds. A download stops when its `signal` aborts. `status` hands a
 // finished download over once, into a folder of its own. `staging` is a
-// folder in Aurral's staging folder, or an absolute path.
+// folder in Aurral's staging folder, or an absolute path. A source with
+// `tagsTrackAlbum` tags each track with the album it took it from, so Aurral
+// can tell when that isn't the requested one.
 export type DownloadSource = {
   id: (typeof NATIVE_SOURCE_IDS)[number] | `${typeof PLUGIN_SOURCE_PREFIX}${string}`;
   staging: string;
+  tagsTrackAlbum?: boolean;
   manualInput?: { label: string; placeholder?: string };
   tracks?: {
     search: (

@@ -684,6 +684,9 @@ function resolveWrittenArtistFields(
   };
 }
 
+const ownsAlbum = ({ albumArtist, artistName }: DownloadTrackFields) =>
+  !albumArtist || albumArtist.toLowerCase() === String(artistName || "").toLowerCase();
+
 function resolveMainAlbumArtist(
   album: NormalizedAlbum | null,
   metadata: ReturnType<typeof withJobRelease>,
@@ -693,7 +696,7 @@ function resolveMainAlbumArtist(
     albumArtists.find((entry) => entry.id === album?.artistId) || albumArtists[0] || null;
   return {
     albumArtist: mainArtist?.name || metadata.albumArtist || metadata.artistName,
-    albumArtistMbid: mainArtist?.id || metadata.artistMbid,
+    albumArtistMbid: mainArtist?.id || (ownsAlbum(metadata) ? metadata.artistMbid : undefined),
   };
 }
 

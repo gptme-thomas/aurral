@@ -49,6 +49,7 @@ import {
   type DownloadTrackFields,
   withJobRelease,
 } from "./downloadUtils.ts";
+import { isSameCoreAlbum } from "./downloadJobs/deemixSearch.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
 import { isPathWithin } from "./libraryFolders.ts";
 import type { LibraryScanPart } from "./libraryScanProgress.ts";
@@ -165,6 +166,24 @@ const normalizeMetadata = (
 const readEmbeddedAurralIdentity = (metadata: ScannedMetadata): AurralIdentity =>
   readAurralIdentity(metadata) || {};
 
+// A download can come from another album than its job requested. Only the
+// recording and artist of that job then describe the file.
+function withoutOtherAlbum(
+  common: Partial<ICommonTagsResult>,
+  trusted: ReturnType<typeof withJobRelease>,
+): ReturnType<typeof withJobRelease> {
+  const album = text(common.album);
+  if (!album || !trusted.albumName || isSameCoreAlbum(album, trusted.albumName)) return trusted;
+  return {
+    ...trusted,
+    albumMbid: null,
+    releaseMbid: null,
+    releaseYear: null,
+    trackNumber: null,
+    discNumber: null,
+  };
+}
+
 function buildEnrichmentFallbackFields(
   common: Partial<ICommonTagsResult> & Record<string, unknown>,
   trusted: ReturnType<typeof withJobRelease>,
@@ -206,7 +225,7 @@ const applyMetadataEnrichment = (
   if ((!enrichment || typeof enrichment !== "object") && Object.keys(embedded).length === 0) {
     return metadata;
   }
-  const trusted = withJobRelease({ ...embedded, ...(enrichment || {}) });
+  const trusted = withoutOtherAlbum(common, withJobRelease({ ...embedded, ...(enrichment || {}) }));
   for (const [key, value] of Object.entries(buildEnrichmentFallbackFields(common, trusted))) {
     if (value == null || String(value).trim() === "") continue;
     if (common[key] == null || String(common[key]).trim() === "") common[key] = value;

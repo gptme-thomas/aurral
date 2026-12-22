@@ -260,6 +260,7 @@ async function handOver(files: string[], directory: string) {
 export const deemixSource = {
   id: "deemix",
   staging: "deemix",
+  tagsTrackAlbum: true,
   tracks: {
     search(track, { upgrade, denied }) {
       refuseUnusableUpgrade(upgrade);
